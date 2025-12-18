@@ -21,7 +21,7 @@ class LLMSummarizer:
     
     def generate_standup_summary(
         self,
-        commits_data: List[Dict],
+        commits_data: Dict,
         calendar_events: List[Dict],
         verbose: bool = False
     ) -> str:
@@ -29,7 +29,7 @@ class LLMSummarizer:
         Generate a standup-ready summary using Claude.
         
         Args:
-            commits_data: List of commit dictionaries from GitHub
+            commits_data: Dictionary of repository data with commits (grouped)
             calendar_events: List of event dictionaries from Google Calendar
             verbose: If True, print the context sent to Claude
             
@@ -79,58 +79,69 @@ class LLMSummarizer:
     
     def _build_context(
         self,
-        commits_data: List[Dict],
+        commits_data: Dict,
         calendar_events: List[Dict]
     ) -> str:
         """
         Build formatted context from commits and calendar data.
         
         Args:
-            commits_data: List of commit dictionaries
+            commits_data: Dictionary of repository data with commits
             calendar_events: List of event dictionaries
             
         Returns:
             Formatted context string
         """
-        context = "# CONTEXT DATA\n\n"
+        context = "# DEVELOPER ACTIVITY DATA\n\n"
         
-        # Add commits information
-        context += "## Recent Commits (Last 24 Hours)\n\n"
+        # Add commits information - grouped by repository
+        context += "## Git Commits (Last 24 Hours)\n\n"
         if commits_data:
-            for commit in commits_data:
-                context += f"- **[{commit['repo_name']}]** {commit['commit_message']}\n"
-                context += f"  - Time: {commit['timestamp']}\n"
-                context += f"  - Files changed: {commit['files_changed']}\n"
-                context += f"  - Changes: +{commit['additions']}/-{commit['deletions']}\n"
+            for repo_name, repo_info in commits_data.items():
+                context += f"### Repository: {repo_name}\n"
+                context += f"- Branch: {repo_info['branch']}\n"
+                context += f"- Total commits: {repo_info['total_commits']}\n"
                 
-                # Add file details if available
-                if commit.get('files_list') and len(commit['files_list']) > 0:
-                    context += f"  - Files modified:\n"
-                    for file_info in commit['files_list'][:10]:  # Limit to first 10 files
-                        status_emoji = {'added': '➕', 'modified': '✏️', 'removed': '➖'}.get(file_info['status'], '📝')
-                        context += f"    {status_emoji} {file_info['filename']} (+{file_info['additions']}/-{file_info['deletions']})\n"
-                    if len(commit['files_list']) > 10:
-                        context += f"    ... and {len(commit['files_list']) - 10} more files\n"
+                # Add flags if present
+                flags = []
+                if repo_info['has_wip']:
+                    flags.append("Contains WIP commits")
+                if repo_info['has_todo']:
+                    flags.append("Has TODO/FIXME notes")
+                if flags:
+                    context += f"- Flags: {', '.join(flags)}\n"
                 
-                # Add full commit message if different from summary
-                if commit.get('full_message') and commit['full_message'] != commit['commit_message']:
-                    context += f"  - Full description: {commit['full_message']}\n"
+                context += "\nCommits:\n"
+                for commit in repo_info['commits']:
+                    context += f"- {commit['commit_message']}\n"
+                    
+                    # Add key files if available
+                    if commit.get('files_list') and len(commit['files_list']) > 0:
+                        key_files = [f['filename'] for f in commit['files_list'][:3]]
+                        context += f"  Key files: {', '.join(key_files)}\n"
+                    
+                    # Add full message if it has more detail
+                    if commit.get('full_message') and commit['full_message'] != commit['commit_message']:
+                        # Only include if it's not too long
+                        if len(commit['full_message']) < 200:
+                            context += f"  Details: {commit['full_message'].strip()}\n"
+                
                 context += "\n"
         else:
             context += "No commits in the last 24 hours.\n\n"
         
         # Add calendar information
-        context += "## Today's Schedule\n\n"
+        context += "## Today's Calendar\n\n"
         if calendar_events:
             for event in calendar_events:
-                context += f"- **{event['start_time']}-{event['end_time']}**: {event['summary']}\n"
-                if event['attendees'] > 0:
-                    context += f"  - Attendees: {event['attendees']}\n"
+                context += f"- {event['start_time']}-{event['end_time']}: {event['summary']}\n"
+                if event.get('description'):
+                    # Try to extract project context from description
+                    desc = event['description'][:150]  # Limit length
+                    context += f"  Context: {desc}\n"
                 if event['location']:
-                    context += f"  - Location: {event['location']}\n"
-                if event['description']:
-                    context += f"  - Description: {event['description']}\n"
-                context += f"  - Duration: {event['duration_minutes']} minutes\n\n"
+                    context += f"  Location: {event['location']}\n"
+                context += "\n"
         else:
             context += "No events scheduled for today.\n\n"
         
@@ -146,52 +157,61 @@ class LLMSummarizer:
         Returns:
             Complete prompt string
         """
-        prompt = f"""You are an AI assistant helping prepare a concise standup meeting update. Based on the developer's recent activity, create a professional 1-minute standup summary.
+        prompt = f"""You're helping a developer prepare their daily standup. Create a natural, conversational summary that sounds like a human wrote it - not a robot.
 
 {context}
 
-IMPORTANT INSTRUCTIONS:
-- Use the SPECIFIC commit messages, file names, and details provided above - don't be generic
-- Quote the actual work done based on commit messages (e.g., if commit says "Fix auth bug", say "I fixed an authentication bug")
-- Mention the specific repositories AND files worked on by name
-- Reference the actual files changed (e.g., "I modified config.py and main.py")
-- Reference the actual number of files changed and lines added/deleted when relevant
-- DO NOT make up vague descriptions - be specific to what the commits actually say
+CRITICAL RULES:
+1. Write like a REAL PERSON preparing for standup - casual, direct, natural
+2. Group commits by repository/project - if multiple commits in same repo, summarize the overall work
+3. Focus on WHAT feature/task was done, NOT implementation details
+4. DO NOT mention: line counts, number of files, technical metrics
+5. DO mention: specific feature names, bug fixes, project names
+6. Branch names: ONLY mention if it's NOT main/master (means it's WIP)
+7. If you see multiple small commits in same repo: say "made several commits on [feature]" not list each one
+8. WIP/TODO flags: consider mentioning as potential blockers if relevant
+9. Maximum 3-4 bullets per section - be selective!
 
-Please generate a standup update with these sections:
+OUTPUT FORMAT (use bullet points only):
 
-**Yesterday/Recent Work**: 
-- What did I accomplish based on the commits above? 
-- Be SPECIFIC - mention actual features, bugs, or changes from commit messages
-- Include repository names and what was done in each
+**Yesterday/Recent Work:**
+• [Project/Repo]: [What specific feature/task - be natural and concise]
+• [Another project if applicable]
 
-**Today's Plan**: 
-- Based on recent work trajectory and calendar events, what am I working on today?
-- Continue work mentioned in commits or attend scheduled meetings
+**Today:**
+• [Meeting from calendar - include project context if in description]
+• [Planned work based on yesterday's commits]
 
-**Blockers**: 
-- Any obstacles? (state "None" if nothing is evident from the data)
+**Blockers:**
+• [Mention WIP/TODO items if they seem blocking]
+• Or just: None
 
-Guidelines:
-- Keep it concise (1 minute when spoken)
-- Use first person ("I worked on...", "I fixed...", "I implemented...")
-- Be SPECIFIC to the actual commits - don't generalize
-- If only one commit, focus deeply on what that specific commit accomplished
+GOOD EXAMPLES:
+• Daily-Context-Builder: Built the GitHub and Calendar integrations, now auto-generating standup summaries
+• Personal-Website (feature/redesign): Redesigned nav component - still WIP, need to finish mobile view
+• Sprint Planning for GE Aerospace project (2pm)
+• Paystand technical interview demo (5:30pm)
 
-Format the response in clear sections with bullet points."""
+BAD EXAMPLES (don't do this):
+• Made commits to Daily-Context-Builder repository with 267 lines added
+• Worked on various files in the codebase
+• Continued development activities
+• Modified calendar_integration.py, github_integration.py, and llm_summarizer.py
+
+Keep it natural, specific, and useful for an actual standup meeting."""
 
         return prompt
     
     def generate_quick_summary(
         self,
-        commits_data: List[Dict],
+        commits_data: Dict,
         calendar_events: List[Dict]
     ) -> str:
         """
         Generate a quick text-based summary without using AI (fallback option).
         
         Args:
-            commits_data: List of commit dictionaries
+            commits_data: Dictionary of repository data with commits
             calendar_events: List of event dictionaries
             
         Returns:
@@ -203,13 +223,15 @@ Format the response in clear sections with bullet points."""
         # Yesterday's work
         summary += "✅ YESTERDAY/RECENT WORK:\n"
         if commits_data:
-            repos_touched = set(c['repo_name'] for c in commits_data)
-            summary += f"   • Made {len(commits_data)} commit(s) across {len(repos_touched)} repo(s)\n"
-            for repo in sorted(repos_touched):
-                repo_commits = [c for c in commits_data if c['repo_name'] == repo]
-                summary += f"   • {repo}: {len(repo_commits)} commit(s)\n"
-                for commit in repo_commits[:3]:  # Show max 3 per repo
+            total_commits = sum(data['total_commits'] for data in commits_data.values())
+            summary += f"   • Made {total_commits} commit(s) across {len(commits_data)} repo(s)\n"
+            for repo_name, repo_info in commits_data.items():
+                branch_info = f" ({repo_info['branch']})" if repo_info['branch'] not in ['main', 'master'] else ""
+                summary += f"   • {repo_name}{branch_info}: {repo_info['total_commits']} commit(s)\n"
+                for commit in repo_info['commits'][:3]:  # Show max 3 per repo
                     summary += f"     - {commit['commit_message']}\n"
+                if repo_info['has_wip']:
+                    summary += f"     ⚠️ Contains WIP commits\n"
         else:
             summary += "   • No commits in the last 24 hours\n"
         
@@ -228,13 +250,20 @@ Format the response in clear sections with bullet points."""
         
         # Blockers
         summary += "🚧 BLOCKERS:\n"
-        summary += "   • None reported\n"
+        blockers_found = False
+        if commits_data:
+            for repo_name, repo_info in commits_data.items():
+                if repo_info['has_todo']:
+                    summary += f"   • {repo_name}: Has TODO/FIXME items to address\n"
+                    blockers_found = True
+        
+        if not blockers_found:
+            summary += "   • None\n"
         
         return summary
 
 
 def main():
-    """Test function for standalone execution."""
     print("🚀 Testing LLM Summarizer...\n")
     
     # Mock data for testing

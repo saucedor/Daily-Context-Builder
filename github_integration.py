@@ -19,21 +19,25 @@ class GitHubIntegration:
         self.github = Github(Config.GITHUB_TOKEN)
         self.username = Config.GITHUB_USERNAME
         
-    def get_recent_commits(self, hours: int = 24) -> List[Dict]:
+    def get_recent_commits(self, hours: int = 24) -> Dict:
         """
         Fetch commits from the last N hours across all user repositories.
+        Returns commits grouped by repository with intelligent analysis.
         
         Args:
             hours: Number of hours to look back (default: 24)
             
         Returns:
-            List of dictionaries containing commit information:
-            - repo_name: Name of the repository
-            - commit_message: Commit message
-            - timestamp: When the commit was made
-            - files_changed: Number of files changed
-            - sha: Commit SHA
-            - url: GitHub URL to the commit
+            Dictionary grouped by repository:
+            {
+                "repo_name": {
+                    "commits": [list of commit dicts],
+                    "branch": "most common branch",
+                    "total_commits": count,
+                    "has_wip": bool,
+                    "has_todo": bool
+                }
+            }
             
         Raises:
             GithubException: If authentication fails or API error occurs
@@ -53,25 +57,60 @@ class GitHubIntegration:
         
         # Calculate time threshold
         since_time = datetime.now(pytz.UTC) - timedelta(hours=hours)
-        commits_data = []
+        repos_data = {}  # Changed to dict for grouping
         
         print(f"🔍 Searching commits since {since_time.strftime('%Y-%m-%d %H:%M:%S UTC')}...")
         
         try:
-            # Get all repositories for the user
-            repos = user.get_repos(sort='pushed', direction='desc')
+            # Strategy: Search ALL events for the user, then extract repos from there
+            # This catches contributions to any repo, not just owned repos
+            
+            # Get user's recent events (includes pushes to any repo)
+            events = user.get_events()
+            repos_to_check = set()
+            
+            # Collect unique repos from push events
+            for event in events:
+                if event.type == "PushEvent":
+                    try:
+                        repo_name = event.repo.name
+                        repos_to_check.add(repo_name)
+                    except:
+                        continue
+                # Limit to recent events (last 100)
+                if len(repos_to_check) > 50:  # Reasonable limit
+                    break
+            
+            print(f"🔍 Found {len(repos_to_check)} repositories with recent activity")
+            
+            # Also add user's own repos
+            user_repos = user.get_repos(sort='pushed', direction='desc')
+            for repo in user_repos:
+                if not repo.archived:
+                    repos_to_check.add(repo.full_name)
+            
+            print(f"🔍 Checking {len(repos_to_check)} total repositories...")
+            
             repo_count = 0
             
-            for repo in repos:
-                # Skip archived repositories
-                if repo.archived:
-                    continue
-                    
-                repo_count += 1
-                
+            # Now check each repo for commits
+            for repo_full_name in repos_to_check:
                 try:
+                    repo = self.github.get_repo(repo_full_name)
+                    
+                    # Skip archived repositories
+                    if repo.archived:
+                        continue
+                        
+                    repo_count += 1
+                    
                     # Get commits from this repository
                     commits = repo.get_commits(author=user, since=since_time)
+                    
+                    repo_commits = []
+                    branches_seen = []
+                    has_wip = False
+                    has_todo = False
                     
                     for commit in commits:
                         commit_date = commit.commit.author.date
@@ -80,22 +119,58 @@ class GitHubIntegration:
                         if commit_date < since_time:
                             continue
                         
+                        # Get branch info
+                        branch_name = "unknown"
+                        try:
+                            branches = repo.get_branches()
+                            for branch in branches:
+                                if branch.commit.sha == commit.sha:
+                                    branch_name = branch.name
+                                    break
+                            # If not found, try to get from first branch that contains this commit
+                            if branch_name == "unknown":
+                                for branch in branches:
+                                    try:
+                                        if repo.compare(branch.commit.sha, commit.sha).ahead_by >= 0:
+                                            branch_name = branch.name
+                                            break
+                                    except:
+                                        continue
+                        except:
+                            # If we can't determine branch, use default
+                            try:
+                                branch_name = repo.default_branch
+                            except:
+                                branch_name = "main"
+                        
+                        branches_seen.append(branch_name)
+                        
                         # Get commit details
-                        # Note: commit.files is a list in PyGithub 2.3+, stats has total files
                         files_count = commit.stats.total if hasattr(commit.stats, 'total') else 0
                         
-                        # Get list of files changed
+                        # Get list of files changed (top 5 most relevant)
                         files_list = []
                         try:
                             for file in commit.files:
                                 files_list.append({
                                     'filename': file.filename,
-                                    'status': file.status,  # added, modified, removed
+                                    'status': file.status,
                                     'additions': file.additions,
                                     'deletions': file.deletions
                                 })
                         except:
-                            pass  # If we can't get file details, continue without them
+                            pass
+                        
+                        # Sort by total changes and take top 5
+                        files_list.sort(key=lambda f: f['additions'] + f['deletions'], reverse=True)
+                        files_list = files_list[:5]
+                        
+                        # Detect WIP/TODO patterns
+                        commit_message_full = commit.commit.message.upper()
+                        if 'WIP' in commit_message_full or 'WORK IN PROGRESS' in commit_message_full:
+                            has_wip = True
+                        if 'TODO' in commit_message_full or 'FIXME' in commit_message_full:
+                            has_todo = True
                         
                         commit_info = {
                             'repo_name': repo.full_name,
@@ -103,63 +178,90 @@ class GitHubIntegration:
                             'full_message': commit.commit.message,
                             'timestamp': commit_date.strftime('%Y-%m-%d %H:%M:%S UTC'),
                             'files_changed': files_count,
-                            'files_list': files_list,  # New: detailed file list
+                            'files_list': files_list,
                             'additions': commit.stats.additions,
                             'deletions': commit.stats.deletions,
-                            'sha': commit.sha[:7],  # Short SHA
-                            'url': commit.html_url
+                            'sha': commit.sha[:7],
+                            'url': commit.html_url,
+                            'branch': branch_name
                         }
                         
-                        commits_data.append(commit_info)
+                        repo_commits.append(commit_info)
+                    
+                    # If we found commits for this repo, add to grouped data
+                    if repo_commits:
+                        # Determine most common branch
+                        most_common_branch = max(set(branches_seen), key=branches_seen.count) if branches_seen else "main"
+                        
+                        repos_data[repo.full_name] = {
+                            'commits': repo_commits,
+                            'branch': most_common_branch,
+                            'total_commits': len(repo_commits),
+                            'has_wip': has_wip,
+                            'has_todo': has_todo
+                        }
                         
                 except GithubException as e:
-                    # Skip repositories we can't access (e.g., empty repos)
+                    # Skip repositories we can't access (e.g., empty repos, permission issues)
                     if e.status == 409:  # Empty repository
                         continue
-                    print(f"⚠️  Warning: Could not access commits from {repo.full_name}: {e.data.get('message', str(e))}")
+                    if e.status == 404:  # Repo not found or no access
+                        continue
+                    print(f"⚠️  Warning: Could not access commits from {repo_full_name}: {e.data.get('message', str(e))}")
+                    continue
+                except Exception as e:
+                    # Catch any other errors and continue
+                    print(f"⚠️  Warning: Error processing {repo_full_name}: {str(e)}")
                     continue
             
+            total_commits = sum(repo_data['total_commits'] for repo_data in repos_data.values())
             print(f"✓ Scanned {repo_count} repositories")
-            print(f"✓ Found {len(commits_data)} commits in the last {hours} hours\n")
+            print(f"✓ Found {total_commits} commits across {len(repos_data)} repositories\n")
             
-            # Sort by timestamp (most recent first)
-            commits_data.sort(key=lambda x: x['timestamp'], reverse=True)
-            
-            return commits_data
+            return repos_data
             
         except Exception as e:
             raise Exception(f"❌ Error fetching commits: {str(e)}") from e
     
-    def format_commits_summary(self, commits: List[Dict]) -> str:
+    def format_commits_summary(self, repos_data: Dict) -> str:
         """
-        Format commits into a human-readable summary.
+        Format commits into a human-readable summary grouped by repository.
         
         Args:
-            commits: List of commit dictionaries
+            repos_data: Dictionary of repository data with commits
             
         Returns:
             Formatted string summary of commits
         """
-        if not commits:
+        if not repos_data:
             return "No commits found in the specified time period."
         
-        summary = f"📊 Summary: {len(commits)} commit(s) found\n\n"
+        total_commits = sum(data['total_commits'] for data in repos_data.values())
+        summary = f"📊 Summary: {total_commits} commit(s) across {len(repos_data)} repository(ies)\n\n"
         
-        for commit in commits:
-            summary += f"• [{commit['repo_name']}] {commit['commit_message']}\n"
-            summary += f"  {commit['timestamp']} | {commit['files_changed']} files | "
-            summary += f"+{commit['additions']}/-{commit['deletions']} | {commit['sha']}\n"
+        for repo_name, repo_info in repos_data.items():
+            summary += f"📦 {repo_name} ({repo_info['branch']})\n"
+            summary += f"   {repo_info['total_commits']} commit(s)"
+            if repo_info['has_wip']:
+                summary += " ⚠️ WIP"
+            if repo_info['has_todo']:
+                summary += " 📝 TODO"
+            summary += "\n\n"
             
-            # Add file details if available
-            if commit.get('files_list') and len(commit['files_list']) > 0:
-                summary += f"  Files: "
-                file_names = [f['filename'] for f in commit['files_list'][:5]]
-                summary += ", ".join(file_names)
-                if len(commit['files_list']) > 5:
-                    summary += f" ... and {len(commit['files_list']) - 5} more"
-                summary += "\n"
-            
-            summary += f"  {commit['url']}\n\n"
+            for commit in repo_info['commits']:
+                summary += f"  • {commit['commit_message']}\n"
+                summary += f"    {commit['timestamp']} | "
+                summary += f"+{commit['additions']}/-{commit['deletions']} | {commit['sha']}\n"
+                
+                # Show top files
+                if commit.get('files_list') and len(commit['files_list']) > 0:
+                    file_names = [f['filename'] for f in commit['files_list'][:3]]
+                    summary += f"    Files: {', '.join(file_names)}"
+                    if commit['files_changed'] > 3:
+                        summary += f" ... +{commit['files_changed'] - 3} more"
+                    summary += "\n"
+                
+                summary += f"    {commit['url']}\n\n"
         
         return summary
 
@@ -170,10 +272,10 @@ def main():
     
     try:
         github_client = GitHubIntegration()
-        commits = github_client.get_recent_commits(hours=24)
+        repos_data = github_client.get_recent_commits(hours=24)
         
-        if commits:
-            print(github_client.format_commits_summary(commits))
+        if repos_data:
+            print(github_client.format_commits_summary(repos_data))
         else:
             print("✓ No commits found in the last 24 hours.")
             

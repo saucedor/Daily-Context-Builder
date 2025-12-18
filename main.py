@@ -109,10 +109,10 @@ For setup instructions, see README.md
         # Step 1: Fetch GitHub commits
         print_section("📡 Step 1/3: Fetching GitHub Commits")
         github_client = GitHubIntegration()
-        commits = github_client.get_recent_commits(hours=args.hours)
+        repos_data = github_client.get_recent_commits(hours=args.hours)
         
-        if args.verbose and commits:
-            print(github_client.format_commits_summary(commits))
+        if args.verbose and repos_data:
+            print(github_client.format_commits_summary(repos_data))
         
         # Step 2: Fetch Calendar events
         print_section("📅 Step 2/3: Fetching Calendar Events")
@@ -129,10 +129,10 @@ For setup instructions, see README.md
         
         if args.no_ai:
             # Use quick summary (no AI)
-            summary = summarizer.generate_quick_summary(commits, events)
+            summary = summarizer.generate_quick_summary(repos_data, events)
         else:
             # Use AI summarization (pass verbose flag)
-            summary = summarizer.generate_standup_summary(commits, events, verbose=args.verbose)
+            summary = summarizer.generate_standup_summary(repos_data, events, verbose=args.verbose)
         
         # Display final result
         print_section("✨ YOUR STANDUP SUMMARY")
@@ -172,11 +172,12 @@ def test_github_only(hours: int) -> int:
     
     try:
         github_client = GitHubIntegration()
-        commits = github_client.get_recent_commits(hours=hours)
+        repos_data = github_client.get_recent_commits(hours=hours)
         
-        if commits:
-            print(github_client.format_commits_summary(commits))
-            print(f"✅ Test successful! Found {len(commits)} commit(s)")
+        if repos_data:
+            print(github_client.format_commits_summary(repos_data))
+            total_commits = sum(data['total_commits'] for data in repos_data.values())
+            print(f"✅ Test successful! Found {total_commits} commit(s) across {len(repos_data)} repository(ies)")
         else:
             print("✅ Test successful! No commits found in the specified time period.")
         
